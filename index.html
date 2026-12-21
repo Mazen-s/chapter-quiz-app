@@ -182,9 +182,11 @@ const mul = (a, b) => [
   a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5],
 ];
 
-// Where pictures sit on a page, in PDF points: [left, bottom, right, top]
+const RULE = 3; // points: a filled or stroked shape thinner than this is a rule of a table grid
+
+// Pictures and drawn tables on a page, in PDF points: [left, bottom, right, top]
 function findImages(list, OPS) {
-  const stack = [], found = [];
+  const stack = [], found = [], rules = [];
   let m = [1, 0, 0, 1, 0, 0];
   list.fnArray.forEach((fn, i) => {
     const a = list.argsArray[i];
@@ -197,9 +199,30 @@ function findImages(list, OPS) {
       const xs = [m[4], m[4] + m[0] + m[2]], ys = [m[5], m[5] + m[1] + m[3]];
       const box = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
       if (box[2] - box[0] > PAINT_MIN && box[3] - box[1] > PAINT_MIN / 2) found.push(box);
+    } else if (fn === OPS.constructPath && a[2]) {
+      const [x0, y0, x1, y1] = a[2], xs = [x0, x1].map(x => m[0] * x + m[4]), ys = [y0, y1].map(y => m[3] * y + m[5]);
+      if (m[1] || m[2]) return; // rotated or skewed: not a table
+      const box = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+      const w = box[2] - box[0], h = box[3] - box[1];
+      if ((w < RULE) !== (h < RULE) && Math.max(w, h) > 8) rules.push(box);
     }
   });
-  return found;
+  return [...found, ...grids(rules)];
+}
+
+// Rules that touch each other make up one table; keep the ones with rows and columns
+function grids(rules) {
+  const groups = [];
+  for (const b of rules) {
+    const near = groups.filter(g => g.box[0] - 2 <= b[2] && b[0] <= g.box[2] + 2 && g.box[1] - 2 <= b[3] && b[1] <= g.box[3] + 2);
+    const g = { box: [...b], n: 1, across: +(b[3] - b[1] < RULE) };
+    for (const o of near) {
+      g.box = [Math.min(g.box[0], o.box[0]), Math.min(g.box[1], o.box[1]), Math.max(g.box[2], o.box[2]), Math.max(g.box[3], o.box[3])];
+      g.n += o.n; g.across += o.across; groups.splice(groups.indexOf(o), 1);
+    }
+    groups.push(g);
+  }
+  return groups.filter(g => g.across >= 3 && g.n - g.across >= 2 && g.box[2] - g.box[0] > 60 && g.box[3] - g.box[1] > 15).map(g => g.box);
 }
 
 const textOf = runs => runs.map(r => r.t).join('');
@@ -212,6 +235,8 @@ async function readPage(pdf, n, OPS) {
   const [x0, y0, , y1] = page.view;
   const fontName = id => { try { return page.commonObjs.get(id).name || ''; } catch { return ''; } };
 
+  // some files indent with a tab drawn as an invisible character: drop those
+  for (const i of items) i.str = i.str.replace(/[\u0000-\u0008\u000b-\u001f\u00ad\ufffd]/g, '');
   const bits = items.filter(i => i.str.trim()).map(i => {
     const f = fontName(i.fontName);
     return { t: i.str, x: i.transform[4] - x0, y: i.transform[5] - y0, w: i.width, h: i.height || Math.abs(i.transform[3]),
@@ -251,8 +276,10 @@ async function readPage(pdf, n, OPS) {
     }
     return { page: n, x: row.bits[0].x, y: base, size, right: end, runs, text: textOf(runs).trim() };
   });
-  const pics = findImages(ops, OPS).map(box => ({ page: n, y: box[3] - y0, box, pic: true }));
-  return { h: y1 - y0, flow: [...lines, ...pics].sort((a, b) => b.y - a.y) };
+  const boxes = findImages(ops, OPS).map(([a, b, c, d]) => [a - x0, b - y0, c - x0, d - y0]);
+  const pics = boxes.map(box => ({ page: n, y: box[3], box, pic: true }));
+  const inside = l => boxes.some(b => l.y > b[1] - 1 && l.y < b[3] + 1 && l.right > b[0] && l.x < b[2]);
+  return { h: y1 - y0, flow: [...lines.filter(l => !inside(l)), ...pics].sort((a, b) => b.y - a.y) };
 }
 
 function dropFurniture(pages) {
@@ -348,7 +375,7 @@ async function parseBank(pdf, OPS, onPage = () => {}) {
 
   // Split the file into passes: usually the blank paper, then the same questions with the key
   const passes = [[]];
-  let q = null;
+  let q = null, lastMeta = null;
   for (const l of flow) {
     const pass = passes.at(-1);
     if (l.pic) { // after the options, a picture belongs to the explanation
@@ -361,7 +388,14 @@ async function parseBank(pdf, OPS, onPage = () => {}) {
       continue;
     }
     const meta = l.text.match(META);
-    if (meta) { if (q) q.meta[meta[1].toLowerCase()] = meta[2].trim(); continue; }
+    if (meta) { if (q) { q.meta[meta[1].toLowerCase()] = meta[2].trim(); q.closed = true; } lastMeta = l; continue; }
+    // a long "Learning Objective:" wraps onto the next line: that is not an explanation
+    const wrapped = lastMeta && lastMeta.page === l.page && lastMeta.y - l.y < l.size * 1.6 && l.x > lastMeta.x - 3;
+    lastMeta = wrapped ? l : null;
+    if (wrapped && !QUESTION.test(l.text)) continue;
+    // after its details (Difficulty, Learning Objective…) start, nothing more belongs to a question,
+    // even when a long objective runs on to the next page
+    if (q?.closed && !QUESTION.test(l.text)) continue;
 
     const num = l.text.match(QUESTION);
     if (num) {
@@ -371,6 +405,7 @@ async function parseBank(pdf, OPS, onPage = () => {}) {
       const restart = n === 1 && last >= 3 && (q.opts.length > 1 || q.answer);
       if (same && (n === last + 1 || restart || (!pass.length && passes.length === 1))) {
         if (restart) passes.push([]);
+        if (q) q.closed = false;
         q = { num: n, mark: num[2], loose: 0, stem: [], opts: [], tail: [], figs: [], whyFigs: [], meta: {}, answer: null, start: l, end: l };
         passes.at(-1).push(q);
         l.runs = cut(l.runs, textOf(l.runs).indexOf(num[0]) + num[0].length);
@@ -384,7 +419,7 @@ async function parseBank(pdf, OPS, onPage = () => {}) {
     if (!q) continue;
     q.end = l;
     const ans = l.text.match(ANSWER);
-    if (ans) { q.answer = ans[1].toUpperCase(); continue; }
+    if (ans) { q.answer = ans[1].toUpperCase(); q.optEnd ??= q.opts.at(-1)?.lines.length; continue; }
     const due = m => m && m[1].charCodeAt(0) === 65 + q.opts.length;
     let opt = l.text.match(OPTION);
     const room = passes.length === 1 || q.opts.length < (passes[0].find(p => p.num === q.num)?.opts.length ?? 0);
@@ -413,7 +448,8 @@ async function parseBank(pdf, OPS, onPage = () => {}) {
     const twin = other?.length === k.opts.length ? other.at(-1) : null;
     const want = twin && join(twin.lines);
     let take = 1;
-    if (want && want.startsWith(join(o.lines.slice(0, 1))))
+    if (k.optEnd) take = k.optEnd; // an "Answer:" line closed the last option
+    else if (want && want.startsWith(join(o.lines.slice(0, 1))))
       while (take < o.lines.length && join(o.lines.slice(0, take)).length < want.length) take++;
     else
       while (take < o.lines.length) {
@@ -450,6 +486,7 @@ async function parseBank(pdf, OPS, onPage = () => {}) {
       whyFigs: k.whyFigs,
       topic: k.meta.topic || p.meta.topic || '',
       level: (k.meta.difficulty || p.meta.difficulty || '').replace(/^\d+\s*/, ''),
+      zoom: Math.min(2.2, Math.max(1.2, 15 / body)), // shows pictures at the size of the text
       ask: passes.length > 1 ? place(p) : null, // printed without the answer
       at: place(k), // printed with the answer
     };
@@ -501,7 +538,7 @@ async function tx(mode, fn) {
 }
 
 const banks = []; // {id, name, pdf, questions, skipped, on}
-const niceName = f => f.replace(/\.pdf$/i, '').replace(/^[0-9a-f]{8}-/, '').replace(/[_-]+/g, ' ').replace(/\b0+(\d)/g, '$1').trim();
+const niceName = f => f.replace(/\.pdf$/i, '').replace(/^[0-9a-f]{8}-/, '').replace(/[_-]+/g, ' ').replace(/([a-z])(\d)/gi, '$1 $2').replace(/\b0+(\d)/g, '$1').trim();
 
 async function addBank(id, filename, buffer, progress) {
   const pdf = await pdfjs.getDocument({ data: new Uint8Array(buffer), isEvalSupported: false, verbosity: 0 }).promise;
@@ -543,14 +580,14 @@ addEventListener('drop', e => {
 });
 
 // Draw one area of a PDF page
-async function crop(bank, page, [x0, y0, x1, y1], alt) {
+async function crop(bank, page, [x0, y0, x1, y1], alt, zoom = 1.35) {
   const p = await bank.pdf.getPage(page), [vx, vy] = p.view;
   const scale = 2.5, vp = p.getViewport({ scale });
   const [l, t] = vp.convertToViewportPoint(vx + x0, vy + y1), [r, b] = vp.convertToViewportPoint(vx + x1, vy + y0);
   const full = el('canvas', { width: Math.ceil(vp.width), height: Math.ceil(vp.height) });
   await p.render({ canvasContext: full.getContext('2d'), viewport: vp }).promise;
   const c = el('canvas.fig', { width: Math.round(r - l), height: Math.round(b - t), role: 'img', 'aria-label': alt });
-  c.style.width = Math.round((x1 - x0) * 1.35) + 'px';
+  c.style.width = Math.round((x1 - x0) * zoom) + 'px';
   c.getContext('2d').drawImage(full, -l, -t);
   return c;
 }
@@ -558,7 +595,7 @@ function figures(q, list = q.figs) {
   return list.map(f => {
     const slot = el('div', null, 'Loading picture…');
     const [a, b, c, d] = f.box;
-    crop(q.bank, f.page, [a - 2, b - 2, c + 2, d + 2], 'Table or formula, shown as a picture from the PDF')
+    crop(q.bank, f.page, [a - 2, b - 2, c + 2, d + 2], 'Table or formula, shown as a picture from the PDF', q.zoom)
       .then(n => slot.replaceChildren(n), () => { slot.textContent = `This picture is on page ${f.page} of the PDF.`; });
     return slot;
   });
